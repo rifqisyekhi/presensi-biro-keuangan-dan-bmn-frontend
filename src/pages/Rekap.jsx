@@ -126,6 +126,7 @@ function Rekap({ keProfile }) {
   const [statusBaru, setStatusBaru] = useState("");
   const [alasanStatus, setAlasanStatus] = useState("");
   const [sedangSimpanStatus, setSedangSimpanStatus] = useState(false);
+  const [kinerjaBaru, setKinerjaBaru] = useState("");
 
   const [modalHapus, setModalHapus] = useState(null);
   const [sedangHapus, setSedangHapus] = useState(false);
@@ -354,52 +355,124 @@ function Rekap({ keProfile }) {
     setModalStatus(baris);
     setStatusBaru(baris.attendanceType || "WFO");
     setAlasanStatus("");
+    setKinerjaBaru(kinerjaAwal(baris));
   };
+
+  // Baris Alpha virtual menampilkan "-" di kolom kinerja; itu
+  // penanda kosong, bukan isi kinerja.
+  const kinerjaAwal = (baris) =>
+    baris?.isVirtual || baris?.kinerja === "-" ? "" : baris?.kinerja || "";
+
+  // Kinerja hanya bisa disimpan ke baris yang ada di tabel. Baris
+  // Alpha virtual baru punya tempat setelah statusnya diubah.
+  const kinerjaTerkunci =
+    Boolean(modalStatus?.isVirtual) && statusBaru === modalStatus?.attendanceType;
 
   const eksekusiUbahStatus = async () => {
     if (!modalStatus) return;
+
+    const statusBerubah = statusBaru !== modalStatus.attendanceType;
+    const kinerjaBerubah =
+      !kinerjaTerkunci && kinerjaBaru.trim() !== kinerjaAwal(modalStatus).trim();
+
+    if (!statusBerubah && !kinerjaBerubah) {
+      showAlert({
+        title: "Tidak Ada Perubahan",
+        message: "Status dan kinerja harian masih sama seperti sebelumnya.",
+        type: "info",
+      });
+      return;
+    }
+
     setSedangSimpanStatus(true);
     setError(null);
     setPesan(null);
 
-    try {
-      const response = await fetch(
-        `${API_URL}/api/rekap/${encodeURIComponent(modalStatus.id)}/status?pemohon=${encodeURIComponent(noWa)}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            attendanceType: statusBaru,
-            alasan: alasanStatus,
-          }),
-        }
-      );
-      const hasil = await response.json();
+    // Status disimpan dulu: untuk baris Alpha virtual, langkah
+    // inilah yang membuat barisnya di tabel, dan kinerja butuh id
+    // baris itu.
+    let idBaris = modalStatus.id;
+    const pesanBerhasil = [];
 
-      if (!response.ok) {
-        throw new Error(hasil.message || "Gagal mengubah status.");
+    try {
+      if (statusBerubah) {
+        const response = await fetch(
+          `${API_URL}/api/rekap/${encodeURIComponent(modalStatus.id)}/status?pemohon=${encodeURIComponent(noWa)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              attendanceType: statusBaru,
+              alasan: alasanStatus,
+            }),
+          }
+        );
+        const hasil = await response.json();
+
+        if (!response.ok) {
+          throw new Error(hasil.message || "Gagal mengubah status.");
+        }
+
+        setData((lama) =>
+          lama
+            ? {
+                ...lama,
+                data: lama.data.map((d) =>
+                  d.id === modalStatus.id
+                    ? {
+                        ...d,
+                        id: hasil.absensi?.id || d.id,
+                        attendanceType: hasil.absensi?.attendanceType || statusBaru,
+                        jenis: hasil.absensi?.jenis || d.jenis,
+                        perubahanStatus: hasil.absensi?.perubahanStatus || d.perubahanStatus,
+                      }
+                    : d
+                ),
+              }
+            : lama
+        );
+
+        idBaris = hasil.absensi?.id || idBaris;
+        pesanBerhasil.push(hasil.message || "Status kehadiran berhasil diubah.");
       }
 
-      setData((lama) =>
-        lama
-          ? {
-              ...lama,
-              data: lama.data.map((d) =>
-                d.id === modalStatus.id
-                  ? {
-                      ...d,
-                      id: hasil.absensi?.id || d.id,
-                      attendanceType: hasil.absensi?.attendanceType || statusBaru,
-                      jenis: hasil.absensi?.jenis || d.jenis,
-                      perubahanStatus: hasil.absensi?.perubahanStatus || d.perubahanStatus,
-                    }
-                  : d
-              ),
-            }
-          : lama
-      );
+      if (kinerjaBerubah) {
+        const response = await fetch(
+          `${API_URL}/api/rekap/${encodeURIComponent(idBaris)}/kinerja?pemohon=${encodeURIComponent(noWa)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ kinerja: kinerjaBaru }),
+          }
+        );
+        const hasil = await response.json();
 
-      setPesan(hasil.message || "Status kehadiran berhasil diubah.");
+        if (!response.ok) {
+          // Status mungkin sudah tersimpan; sebutkan supaya petugas
+          // tidak mengira keduanya gagal.
+          throw new Error(
+            (pesanBerhasil.length ? `${pesanBerhasil.join(" ")} Tetapi kinerja harian gagal disimpan: ` : "") +
+              (hasil.message || "Gagal mengubah kinerja harian.")
+          );
+        }
+
+        setData((lama) =>
+          lama
+            ? {
+                ...lama,
+                data: lama.data.map((d) =>
+                  d.id === idBaris || d.id === modalStatus.id
+                    ? { ...d, id: idBaris, kinerja: hasil.absensi?.kinerja ?? kinerjaBaru.trim() }
+                    : d
+                ),
+              }
+            : lama
+        );
+
+        pesanBerhasil.push(hasil.message || "Kinerja harian berhasil diubah.");
+      }
+
+      setPesan(pesanBerhasil.join(" "));
       setModalStatus(null);
 
       // Popup, bukan hanya setPesan.
@@ -410,8 +483,8 @@ function Rekap({ keProfile }) {
       // yang berhasil tidak terasa berbeda dari yang gagal diam.
       // Alur hapus sudah memakai pola ini; ubah status menyusul.
       showAlert({
-        title: "Status Diubah",
-        message: hasil.message || "Status kehadiran berhasil diubah.",
+        title: "Perubahan Disimpan",
+        message: pesanBerhasil.join(" "),
         type: "success",
       });
     } catch (err) {
@@ -422,7 +495,7 @@ function Rekap({ keProfile }) {
       // menjelaskan sebabnya, misalnya kenapa Alpha tidak bisa
       // dipilih atau kenapa statusnya sudah sama.
       showAlert({
-        title: "Gagal Mengubah Status",
+        title: "Gagal Menyimpan Perubahan",
         message: err.message || "Terjadi kesalahan saat mengubah status.",
         type: "error",
       });
@@ -1059,7 +1132,7 @@ function Rekap({ keProfile }) {
                               type="button"
                               onClick={() => bukaModalStatus(baris)}
                               className="p-1.5 rounded-lg border border-mist text-slate-600 hover:text-brand hover:border-brand hover:bg-blue-50/50 transition-all cursor-pointer"
-                              title="Ubah Status Kehadiran"
+                              title="Ubah Status / Kinerja Harian"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
@@ -1264,7 +1337,7 @@ function Rekap({ keProfile }) {
                         type="button"
                         onClick={() => bukaModalStatus(baris)}
                         className="p-1.5 rounded-lg border border-mist text-slate-600 hover:bg-slate-100 cursor-pointer"
-                        title="Ubah Status"
+                        title="Ubah Status / Kinerja Harian"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
@@ -1647,7 +1720,7 @@ function Rekap({ keProfile }) {
             <div className="p-4 border-b border-mist flex items-center justify-between bg-slate-50">
               <div className="flex items-center gap-2">
                 <Edit3 className="w-4 h-4 text-brand" />
-                <h3 className="font-bold text-sm text-navy">Ubah Status Kehadiran</h3>
+                <h3 className="font-bold text-sm text-navy">Ubah Status &amp; Kinerja Harian</h3>
               </div>
               <button
                 onClick={() => setModalStatus(null)}
@@ -1700,6 +1773,24 @@ function Rekap({ keProfile }) {
                 />
               </div>
 
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Kinerja Harian</label>
+                <textarea
+                  value={kinerjaBaru}
+                  onChange={(e) => setKinerjaBaru(e.target.value)}
+                  disabled={sedangSimpanStatus || kinerjaTerkunci}
+                  placeholder={
+                    kinerjaTerkunci
+                      ? "Ubah status kehadiran dulu untuk mengisi kinerja"
+                      : "Uraian pekerjaan pegawai pada tanggal ini"
+                  }
+                  maxLength={500}
+                  rows={3}
+                  className="w-full border border-mist rounded-xl px-3 py-2 text-xs bg-white focus:outline-hidden focus:ring-2 focus:ring-brand/30 focus:border-brand disabled:bg-slate-50 disabled:text-slate-400 resize-y"
+                />
+                <p className="text-[10px] text-slate-400 mt-0.5 text-right">{kinerjaBaru.length}/500</p>
+              </div>
+
               {statusBaru === "DINAS" && modalStatus.attendanceType !== "DINAS" && (
                 <div className="bg-amber-50 border border-amber-200/80 p-3 rounded-xl text-[11px] text-amber-800 leading-relaxed">
                   <strong>Catatan Dinas Luar:</strong> Status dinas luar tidak terikat jam kantor. Kolom Jam Harus Checkout, Terlambat, dan Menit Kerja akan disesuaikan di rekap.
@@ -1735,7 +1826,7 @@ function Rekap({ keProfile }) {
                 disabled={sedangSimpanStatus || !statusBaru}
                 className="px-5 py-2 bg-brand hover:bg-brand/90 text-white rounded-xl text-xs font-bold transition-all shadow-xs disabled:opacity-50 cursor-pointer"
               >
-                {sedangSimpanStatus ? "Menyimpan..." : "Simpan Status"}
+                {sedangSimpanStatus ? "Menyimpan..." : "Simpan"}
               </button>
             </div>
           </div>
